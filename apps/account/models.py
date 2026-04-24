@@ -1,0 +1,358 @@
+#Defults 
+from collections.abc import Iterable
+from functools import partial
+
+# Django
+from django.db import models
+from django.db.models import JSONField, Q, Value
+from django.db.models.expressions import Exists, OuterRef
+from django.contrib.postgres.indexes import BTreeIndex, GinIndex
+from django.contrib.auth.models import BaseUserManager, AbstractBaseUser, PermissionsMixin, _user_has_perm,Permission,Group
+from django.forms.models import model_to_dict
+from django.utils.crypto import get_random_string
+
+# Third-party
+from jsonschema import ValidationError
+from phonenumber_field.modelfields import PhoneNumber, PhoneNumberField
+from django_countries.fields import Country, CountryField
+# Local
+from common.models import  ModelWithMetadata
+from common.permission.enums import BasePermissionEnum, AccountPermissions, get_permissions
+from .validators import validate_possible_number
+
+
+
+# ==================== Address ====================
+
+
+class PossiblePhoneNumberField(PhoneNumberField):
+    """Less strict field for phone numbers written to database."""
+
+    default_validators = [validate_possible_number]
+
+
+class AddressQueryset(models.QuerySet["Address"]):
+    def annotate_default(self, user):
+        # Set default shipping/billing address pk to None
+        # if default shipping/billing address doesn't exist
+        default_shipping_address_pk, default_billing_address_pk = None, None
+        if user.default_shipping_address:
+            default_shipping_address_pk = user.default_shipping_address.pk
+        if user.default_billing_address:
+            default_billing_address_pk = user.default_billing_address.pk
+
+        return user.addresses.annotate(
+            user_default_shipping_address_pk=Value(
+                default_shipping_address_pk, models.IntegerField()
+            ),
+            user_default_billing_address_pk=Value(
+                default_billing_address_pk, models.IntegerField()
+            ),
+        )
+
+AddressManager = models.Manager.from_queryset(AddressQueryset)
+
+class Address(ModelWithMetadata):
+    first_name = models.CharField(max_length=256, blank=True)
+    last_name = models.CharField(max_length=256, blank=True)
+
+    street_address_1 = models.CharField(max_length=256)
+    street_address_2 = models.CharField(max_length=256, blank=True)
+
+    city = models.CharField(max_length=256)
+    postal_code = models.CharField(max_length=20)
+
+    country = models.CharField(max_length=2)  # ISO code (NP, IN, US)
+    phone = models.CharField(max_length=20, blank=True)
+    user = models.ForeignKey(
+        'User',
+        related_name="addresses",
+        on_delete=models.CASCADE,
+        null=True, 
+        blank=True
+    )
+
+  
+    
+    objects = AddressManager()
+
+   
+    class Meta:
+        ordering = ("pk",)
+        indexes = [
+            *ModelWithMetadata.Meta.indexes,
+            GinIndex(
+                name="address_search_gin",
+                # `opclasses` and `fields` should be the same length
+                fields=["first_name", "last_name", "city", "country"],
+                opclasses=["gin_trgm_ops"] * 4,
+            ),
+            GinIndex(
+                name="address_street_search_gin",
+                # `opclasses` and `fields` should be the same length
+                fields=[
+                    "street_address_1",
+                    "street_address_2",
+                    "city",
+                    "postal_code",
+                    "phone",
+                ],
+                opclasses=["gin_trgm_ops"] * 5,
+            ),
+            BTreeIndex(
+                fields=["country"],
+                name="address_country_idx",
+            ),
+        ]
+    def __str__(self):
+        return f"{self.street_address_1}, {self.city}"
+    
+    def __eq__(self, other):
+        if not isinstance(other, Address):
+            return False
+        return self.as_data() == other.as_data()
+
+    __hash__ = models.Model.__hash__
+
+    def as_data(self):
+        """Return the address as a dict suitable for passing as kwargs.
+
+        Result does not contain the primary key or an associated user.
+        """
+        data = model_to_dict(self, exclude=["id", "user"])
+        if isinstance(data["country"], Country):
+            data["country"] = data["country"].code
+        if isinstance(data["phone"], PhoneNumber) and not data["validation_skipped"]:
+            data["phone"] = data["phone"].as_e164
+        return data
+
+    def get_copy(self):
+        """Return a new instance of the same address."""
+        return Address.objects.create(**self.as_data())
+    
+
+
+# ==================== User ====================
+
+class UserRole(models.TextChoices):
+    CUSTOMER = "customer", "Customer"
+    SELLER = "seller", "Seller"
+    ADMIN = "admin", "Admin"
+
+
+
+class UserManager(BaseUserManager):
+    def create_user(self, email, password=None, **extra_fields):
+        if not email:
+            raise ValueError("Email is required")
+
+        email = self.normalize_email(email)
+        user = self.model(email=email, **extra_fields)
+        user.set_password(password)
+        user.save()
+        return user
+
+    def create_superuser(self, email, password=None, **extra_fields):
+        extra_fields.setdefault("is_staff", True)
+        extra_fields.setdefault("is_superuser", True)
+
+        return self.create_user(email, password, **extra_fields)
+    
+class User(PermissionsMixin, ModelWithMetadata, AbstractBaseUser):
+    email = models.EmailField(unique=True)
+    first_name = models.CharField(max_length=256, blank=True)
+    last_name = models.CharField(max_length=256, blank=True)
+    role = models.CharField(max_length=20, choices=UserRole.choices, default=UserRole.CUSTOMER)
+    is_active = models.BooleanField(default=True)
+    is_staff = models.BooleanField(default=False)
+    last_password_reset_request = models.DateTimeField(null=True, blank=True)
+    phone_number = models.CharField(max_length=20, blank=True)
+
+    default_shipping_address = models.ForeignKey(
+        Address, related_name="+", null=True, blank=True, on_delete=models.SET_NULL
+    )
+    default_billing_address = models.ForeignKey(
+        Address, related_name="+", null=True, blank=True, on_delete=models.SET_NULL
+    )
+    avatar = models.ImageField(upload_to="user-avatars", blank=True, null=True)
+
+    
+
+    jwt_token_key = models.CharField(
+        max_length=12, default=partial(get_random_string, length=12)
+    )
+
+    # Denormalized number of orders placed by the user
+    number_of_orders = models.PositiveIntegerField(default=0, db_default=0)
+
+    objects = UserManager()
+
+    USERNAME_FIELD = "email"
+    REQUIRED_FIELDS = []
+
+    class Meta:
+        ordering = ("email",)
+        permissions = (
+            (AccountPermissions.MANAGE_USERS.codename, "Manage customers."),
+            (AccountPermissions.MANAGE_STAFF.codename, "Manage staff."),
+            (AccountPermissions.IMPERSONATE_USER.codename, "Impersonate user."),
+        )
+        indexes = [
+            *ModelWithMetadata.Meta.indexes,
+            # Orders searching index
+            GinIndex(
+                name="order_user_search_gin",
+                # `opclasses` and `fields` should be the same length
+                fields=["email", "first_name", "last_name"],
+                opclasses=["gin_trgm_ops"] * 3,
+            ),
+            # Account searching index
+           
+            GinIndex(
+                name="user_p_meta_jsonb_path_idx",
+                fields=["private_metadata"],
+                opclasses=["jsonb_path_ops"],
+            ),
+            GinIndex(
+                fields=["first_name"],
+                name="first_name_gin",
+                opclasses=["gin_trgm_ops"],
+            ),
+            GinIndex(
+                fields=["last_name"],
+                name="last_name_gin",
+                opclasses=["gin_trgm_ops"],
+            ),
+           
+            BTreeIndex(
+                fields=["email"],
+                name="user_email_idx",
+            ),
+            BTreeIndex(
+                fields=["number_of_orders"],
+                name="user_number_of_orders_idx",
+            ),
+        ]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._effective_permissions = None
+
+    def __str__(self):
+        return self.email
+    
+    @property
+    def effective_permissions(self) -> models.QuerySet[Permission]:
+        if self._effective_permissions is None:
+            self._effective_permissions = get_permissions()
+            if not self.is_superuser:
+                UserPermission = User.user_permissions.through
+                user_permission_queryset = UserPermission._default_manager.filter(
+                    user_id=self.pk
+                ).values("permission_id")
+
+                UserGroup = User.groups.through
+                GroupPermission = Group.permissions.through
+                user_group_queryset = UserGroup._default_manager.filter(
+                    user_id=self.pk
+                ).values("group_id")
+                group_permission_queryset = GroupPermission.objects.filter(
+                    Exists(user_group_queryset.filter(group_id=OuterRef("group_id")))
+                ).values("permission_id")
+
+                self._effective_permissions = self._effective_permissions.filter(
+                    Q(
+                        Exists(
+                            user_permission_queryset.filter(
+                                permission_id=OuterRef("pk")
+                            )
+                        )
+                    )
+                    | Q(
+                        Exists(
+                            group_permission_queryset.filter(
+                                permission_id=OuterRef("pk")
+                            )
+                        )
+                    )
+                )
+        return self._effective_permissions
+
+    
+    @effective_permissions.setter
+    def effective_permissions(self, value: models.QuerySet[Permission]):
+        self._effective_permissions = value
+        # Drop cache for authentication backend
+        self._effective_permissions_cache = None
+
+    def clean(self):
+        if self.role == "admin" and not self.is_staff:
+            raise ValidationError("Admin must be staff")
+
+    def get_full_name(self):
+        if self.first_name or self.last_name:
+            return f"{self.first_name} {self.last_name}".strip()
+        if self.default_billing_address:
+            first_name = self.default_billing_address.first_name
+            last_name = self.default_billing_address.last_name
+            if first_name or last_name:
+                return f"{first_name} {last_name}".strip()
+        return self.email
+
+    def get_short_name(self):
+        return self.email
+
+    def has_perm(self, perm: BasePermissionEnum | str, obj=None) -> bool:
+        # This method is overridden to accept perm as BasePermissionEnum
+        perm = perm.value if isinstance(perm, BasePermissionEnum) else perm
+
+        # Active superusers have all permissions.
+        if self.is_active and self.is_superuser and not self._effective_permissions:
+            return True
+        return _user_has_perm(self, perm, obj)
+
+    def has_perms(
+        self, perm_list: Iterable[BasePermissionEnum | str], obj=None
+    ) -> bool:
+        # This method is overridden to accept perm as BasePermissionEnum
+        perm_list = [
+            perm.value if isinstance(perm, BasePermissionEnum) else perm
+            for perm in perm_list
+        ]
+        return super().has_perms(perm_list, obj)
+    
+    # def can_login(self, site_settings: SiteSettings):
+    #     return self.is_active and (
+    #         site_settings.allow_login_without_confirmation
+    #         or not site_settings.enable_account_confirmation_by_email
+    #         or self.is_confirmed
+    #     )
+
+# ==================== UserDeviceSession ====================
+
+class UserDeviceSession(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="device_sessions")
+
+    session_key = models.CharField(max_length=40, unique=True)
+
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.TextField(blank=True)
+
+    device_type = models.CharField(
+        max_length=20,
+        choices=[("mobile", "Mobile"), ("desktop", "Desktop"), ("tablet", "Tablet")],
+        default="desktop",
+    )
+
+    is_active = models.BooleanField(default=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    last_seen = models.DateTimeField(auto_now=True)
+
+    logged_out_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["user", "is_active"]),
+            models.Index(fields=["session_key"]),
+        ]
